@@ -1,0 +1,237 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: /automations/{automationId}
+// Document ID: Auto-generated Firestore ID
+// Fields:
+//   - ownerId: string (required, immutable, 1..128) - Firebase Auth UID of owner
+//   - name: string (required, 1..100) - Campaign name
+//   - active: bool (required) - Whether the automation is active
+//   - mediaId: string (required, 1..100) - Instagram media ID or "ALL"
+//   - mediaLabel: string (optional, 0..200) - Display caption/label for selected post
+//   - keywords: list<string> (required, 1..20 items, each 1..60 chars) - Trigger keywords
+//   - matchType: string (required, "CONTAINS" | "EXACT") - Keyword match mode
+//   - dmMessage: string (required, 1..1000) - Private DM template
+//   - linkButtonTitle: string (optional, 0..20) - Optional DM CTA button title
+//   - linkButtonUrl: string (optional, "" or https?:// URL up to 500 chars) - Optional CTA URL
+//   - publicReplyEnabled: bool (required) - Whether to post a public comment reply
+//   - publicReplyMessage: string (optional, 0..500) - Public reply template
+//   - triggerCount: number (required, 0 on create, immutable by client, >= 0) - Server-incremented count
+//   - createdAt: string (required, immutable, 1..64) - ISO 8601 creation timestamp
+//   - updatedAt: string (required, 1..64) - ISO 8601 last update timestamp
+//
+// Collection: /instagramConfigs/{ownerId}
+// Document ID: Firebase Auth UID of workspace owner
+// Fields:
+//   - Server-only Meta/Instagram credentials (accessToken, appSecret, facebookAppSecret,
+//     webhookVerifyToken, instagramAccountId, apiHost, connected, etc.) managed exclusively
+//     via Firebase Admin SDK in server.js.
+//
+// Collection: /webhookLogs/{logId}
+// Document ID: Deterministic deduplication key (${ownerId}_${commentId})
+// Fields:
+//   - ownerId, commentId, automationId, automationName, instagramAccountId, mediaId,
+//     commenterUsername, commentText, matchedKeyword, dmStatus, publicReplyStatus,
+//     errorMessage, createdAt. Written exclusively via Firebase Admin SDK in server.js.
+//
+// ===============================================================
+// Access Matrix
+// ===============================================================
+//
+// /automations/{automationId}:
+//   - get, list, delete: Authenticated owner only (resource.data.ownerId == request.auth.uid)
+//   - create: Authenticated owner only, triggerCount == 0, strict schema validation
+//   - update: Authenticated owner only, immutable fields locked, strict schema validation
+//
+// /instagramConfigs/{ownerId}:
+//   - read, write: Denied for all clients (server-only via Firebase Admin SDK)
+//
+// /webhookLogs/{logId}:
+//   - get, list: Authenticated owner only (resource.data.ownerId == request.auth.uid)
+//   - write: Denied for all clients (server-only via Firebase Admin SDK)
+//
+// All other paths:
+//   - read, write: Denied by default
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // -----------------------------------------------------------
+    // Helper Functions
+    // -----------------------------------------------------------
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isOwner(resource.data.ownerId);
+    }
+
+    function uidUnchanged() {
+      return !('ownerId' in request.resource.data) ||
+        request.resource.data.ownerId == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return !('ownerId' in request.resource.data) ||
+        request.resource.data.ownerId == resource.data.ownerId;
+    }
+
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+        (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalUrl(data, field, maxLen) {
+      return !(field in data) ||
+        (data[field] is string &&
+          (data[field].size() == 0 ||
+            (data[field].size() <= maxLen && data[field].matches('^https?://.*'))));
+    }
+
+    function isValidKeyword(kw) {
+      return kw is string && kw.size() >= 1 && kw.size() <= 60;
+    }
+
+    function isValidKeywordsList(keywords) {
+      return keywords is list &&
+        keywords.size() >= 1 &&
+        keywords.size() <= 20 &&
+        isValidKeyword(keywords[0]) &&
+        (keywords.size() <= 1 || isValidKeyword(keywords[1])) &&
+        (keywords.size() <= 2 || isValidKeyword(keywords[2])) &&
+        (keywords.size() <= 3 || isValidKeyword(keywords[3])) &&
+        (keywords.size() <= 4 || isValidKeyword(keywords[4])) &&
+        (keywords.size() <= 5 || isValidKeyword(keywords[5])) &&
+        (keywords.size() <= 6 || isValidKeyword(keywords[6])) &&
+        (keywords.size() <= 7 || isValidKeyword(keywords[7])) &&
+        (keywords.size() <= 8 || isValidKeyword(keywords[8])) &&
+        (keywords.size() <= 9 || isValidKeyword(keywords[9])) &&
+        (keywords.size() <= 10 || isValidKeyword(keywords[10])) &&
+        (keywords.size() <= 11 || isValidKeyword(keywords[11])) &&
+        (keywords.size() <= 12 || isValidKeyword(keywords[12])) &&
+        (keywords.size() <= 13 || isValidKeyword(keywords[13])) &&
+        (keywords.size() <= 14 || isValidKeyword(keywords[14])) &&
+        (keywords.size() <= 15 || isValidKeyword(keywords[15])) &&
+        (keywords.size() <= 16 || isValidKeyword(keywords[16])) &&
+        (keywords.size() <= 17 || isValidKeyword(keywords[17])) &&
+        (keywords.size() <= 18 || isValidKeyword(keywords[18])) &&
+        (keywords.size() <= 19 || isValidKeyword(keywords[19]));
+    }
+
+    // -----------------------------------------------------------
+    // Domain Validators
+    // -----------------------------------------------------------
+
+    function isValidAutomation(data) {
+      return hasRequiredFields(data, [
+          'ownerId',
+          'name',
+          'active',
+          'mediaId',
+          'keywords',
+          'matchType',
+          'dmMessage',
+          'publicReplyEnabled',
+          'triggerCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        hasOnlyAllowedFields(data, [
+          'ownerId',
+          'name',
+          'active',
+          'mediaId',
+          'mediaLabel',
+          'keywords',
+          'matchType',
+          'dmMessage',
+          'linkButtonTitle',
+          'linkButtonUrl',
+          'publicReplyEnabled',
+          'publicReplyMessage',
+          'triggerCount',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        isNonEmptyString(data.ownerId, 1, 128) &&
+        isNonEmptyString(data.name, 1, 100) &&
+        data.active is bool &&
+        isNonEmptyString(data.mediaId, 1, 100) &&
+        isOptionalString(data, 'mediaLabel', 200) &&
+        isValidKeywordsList(data.keywords) &&
+        data.matchType is string &&
+        data.matchType in ['CONTAINS', 'EXACT'] &&
+        isNonEmptyString(data.dmMessage, 1, 1000) &&
+        isOptionalString(data, 'linkButtonTitle', 20) &&
+        isValidOptionalUrl(data, 'linkButtonUrl', 500) &&
+        data.publicReplyEnabled is bool &&
+        isOptionalString(data, 'publicReplyMessage', 500) &&
+        data.triggerCount is number &&
+        data.triggerCount >= 0 &&
+        isNonEmptyString(data.createdAt, 1, 64) &&
+        isNonEmptyString(data.updatedAt, 1, 64);
+    }
+
+    // -----------------------------------------------------------
+    // Collection Rules
+    // -----------------------------------------------------------
+
+    match /automations/{automationId} {
+      allow get, list: if isDocOwner();
+
+      allow create: if isAuthenticated() &&
+        uidUnchanged() &&
+        isOwner(request.resource.data.ownerId) &&
+        request.resource.data.triggerCount == 0 &&
+        isValidAutomation(request.resource.data);
+
+      allow update: if isDocOwner() &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['ownerId', 'createdAt', 'triggerCount']) &&
+        isValidAutomation(request.resource.data);
+
+      allow delete: if isDocOwner();
+    }
+
+    match /instagramConfigs/{ownerId} {
+      allow read, write: if false;
+    }
+
+    match /webhookLogs/{logId} {
+      allow get, list: if isDocOwner();
+      allow write: if false;
+    }
+
+    // Default deny for all unmatched collections and subcollections
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
