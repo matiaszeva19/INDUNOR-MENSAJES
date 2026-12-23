@@ -7,6 +7,7 @@ import { initializeApp, getApps } from 'firebase-admin/app';
 import { getAuth } from 'firebase-admin/auth';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import {
+  getMediaCommentsWithReplies,
   listInstagramMedia,
   matchKeyword,
   parseCommentEvents,
@@ -518,6 +519,359 @@ app.post('/api/simulate', requireAuth, async (req, res) => {
   } catch (err) {
     console.error('POST /api/simulate error:', err);
     return res.status(500).json({ error: 'No se pudo ejecutar la simulación.' });
+  }
+});
+
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const RATE_LIMIT_CODES = new Set([4, 17, 368, 613, 80002]);
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+app.post('/api/backfill/scan', requireAuth, async (req, res) => {
+  const ownerId = req.user.uid;
+  const { mediaId, automationId, skipDuplicateUsers = true } = req.body || {};
+
+  if (!mediaId || !String(mediaId).trim()) {
+    return res.status(400).json({ error: 'Seleccioná una publicación o pegá su Media ID.' });
+  }
+
+  try {
+    const cfgSnap = await db.collection('instagramConfigs').doc(ownerId).get();
+    if (!cfgSnap.exists || !cfgSnap.data()?.accessToken) {
+      return res.status(400).json({
+        error: 'Primero conectá la cuenta de Instagram en la pestaña Conexión Instagram.',
+      });
+    }
+    const cfg = cfgSnap.data();
+
+    const autoSnap = await db.collection('automations').where('ownerId', '==', ownerId).get();
+    let automations = autoSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+    if (automationId && automationId !== 'ALL') {
+      automations = automations.filter((a) => a.id === automationId);
+    }
+    if (automations.length === 0) {
+      return res.status(400).json({
+        error: 'Creá al menos una regla activa en Automatizaciones antes de escanear comentarios.',
+      });
+    }
+
+    const [comments, logsSnap] = await Promise.all([
+      getMediaCommentsWithReplies({
+        accessToken: cfg.accessToken,
+        apiHost: cfg.apiHost || 'instagram',
+        mediaId: String(mediaId).trim(),
+        maxComments: 500,
+      }),
+      db.collection('webhookLogs').where('ownerId', '==', ownerId).get(),
+    ]);
+
+    const sentCommentIds = new Set();
+    const sentUsersOnMedia = new Set();
+    for (const d of logsSnap.docs) {
+      const log = d.data();
+      if (log.dmStatus === 'SENT') {
+        if (log.commentId) sentCommentIds.add(String(log.commentId));
+        if (log.mediaId === String(mediaId).trim() && log.commenterUsername) {
+          sentUsersOnMedia.add(String(log.commenterUsername).toLowerCase());
+        }
+      }
+    }
+
+    const ownerAccountId = String(cfg.instagramAccountId || '');
+    const ownerUsername = String(cfg.instagramUsername || '').toLowerCase();
+    const nowMs = Date.now();
+
+    const summary = {
+      total: comments.length,
+      ready: 0,
+      repliedByOwner: 0,
+      alreadySent: 0,
+      selfComments: 0,
+      noMatch: 0,
+      expired7d: 0,
+    };
+    const readyItems = [];
+    const skippedSample = [];
+    const seenReadyUsers = new Set();
+
+    const pushSkipped = (comment, reason) => {
+      if (skippedSample.length < 60) {
+        skippedSample.push({
+          commentId: comment.id,
+          commenterUsername: comment.fromUsername || 'usuario',
+          commentText: comment.text.slice(0, 240),
+          reason,
+        });
+      }
+    };
+
+    for (const comment of comments) {
+      const fromId = String(comment.fromId || '');
+      const fromUser = String(comment.fromUsername || '').toLowerCase();
+
+      if (
+        (ownerAccountId && fromId === ownerAccountId) ||
+        (ownerUsername && fromUser === ownerUsername)
+      ) {
+        summary.selfComments += 1;
+        pushSkipped(comment, 'self_comment');
+        continue;
+      }
+
+      const repliedByOwner = (comment.replies || []).some((reply) => {
+        const rId = String(reply.fromId || '');
+        const rUser = String(reply.fromUsername || '').toLowerCase();
+        return (
+          (ownerAccountId && rId === ownerAccountId) ||
+          (ownerUsername && rUser === ownerUsername)
+        );
+      });
+
+      if (repliedByOwner) {
+        summary.repliedByOwner += 1;
+        pushSkipped(comment, 'replied_by_owner');
+        continue;
+      }
+
+      if (sentCommentIds.has(comment.id) || (skipDuplicateUsers && fromUser && sentUsersOnMedia.has(fromUser))) {
+        summary.alreadySent += 1;
+        pushSkipped(comment, 'already_sent');
+        continue;
+      }
+
+      const commentTimeMs = comment.timestamp ? Date.parse(comment.timestamp) : NaN;
+      if (!Number.isNaN(commentTimeMs) && nowMs - commentTimeMs > SEVEN_DAYS_MS) {
+        summary.expired7d += 1;
+        pushSkipped(comment, 'expired_7d');
+        continue;
+      }
+
+      const candidateRules =
+        automationId && automationId !== 'ALL'
+          ? automations.map((r) => ({ ...r, active: true, mediaId: 'ALL' }))
+          : automations;
+
+      const match = selectMatchingRule(
+        candidateRules,
+        String(mediaId).trim(),
+        undefined,
+        comment.text
+      );
+
+      if (!match) {
+        summary.noMatch += 1;
+        pushSkipped(comment, 'no_match');
+        continue;
+      }
+
+      if (skipDuplicateUsers && fromUser && seenReadyUsers.has(fromUser)) {
+        summary.alreadySent += 1;
+        pushSkipped(comment, 'already_sent');
+        continue;
+      }
+      if (fromUser) seenReadyUsers.add(fromUser);
+
+      const { rule, matchedKeyword } = match;
+      summary.ready += 1;
+      readyItems.push({
+        commentId: comment.id,
+        commenterUsername: comment.fromUsername || 'usuario',
+        commentText: comment.text.slice(0, 300),
+        timestamp: comment.timestamp || '',
+        automationId: rule.id,
+        automationName: rule.name,
+        matchedKeyword,
+        dmPreview: renderTemplate(rule.dmMessage, { username: comment.fromUsername }),
+        publicReplyPreview: rule.publicReplyEnabled
+          ? pickPublicReplyVariation(rule.publicReplyMessage, { username: comment.fromUsername })
+          : '',
+      });
+    }
+
+    return res.json({
+      mediaId: String(mediaId).trim(),
+      summary,
+      readyItems,
+      skippedSample,
+    });
+  } catch (err) {
+    console.error('POST /api/backfill/scan error:', err);
+    return res.status(400).json({
+      error: err?.message || 'No se pudieron leer los comentarios de esta publicación.',
+    });
+  }
+});
+
+app.post('/api/backfill/send', requireAuth, async (req, res) => {
+  const ownerId = req.user.uid;
+  const { mediaId, items } = req.body || {};
+
+  if (!mediaId || !Array.isArray(items) || items.length === 0) {
+    return res.status(400).json({ error: 'No hay comentarios seleccionados para enviar.' });
+  }
+
+  const batch = items.slice(0, 25);
+
+  try {
+    const cfgSnap = await db.collection('instagramConfigs').doc(ownerId).get();
+    if (!cfgSnap.exists || !cfgSnap.data()?.accessToken || !cfgSnap.data()?.instagramAccountId) {
+      return res.status(400).json({
+        error: 'Primero conectá y probá la cuenta de Instagram en la pestaña Conexión Instagram.',
+      });
+    }
+    const cfg = cfgSnap.data();
+
+    const autoSnap = await db.collection('automations').where('ownerId', '==', ownerId).get();
+    const rulesById = new Map(autoSnap.docs.map((d) => [d.id, { id: d.id, ...d.data() }]));
+
+    let sent = 0;
+    let failed = 0;
+    let skipped = 0;
+    let rateLimited = false;
+    let rateLimitMessage = '';
+    const results = [];
+
+    for (let i = 0; i < batch.length; i += 1) {
+      const item = batch[i];
+      const commentId = String(item.commentId || '').trim();
+      const rule = rulesById.get(String(item.automationId || ''));
+      if (!commentId || !rule) {
+        skipped += 1;
+        continue;
+      }
+
+      const safeDocId = `${ownerId}_${commentId}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      const logRef = db.collection('webhookLogs').doc(safeDocId);
+      const nowIso = new Date().toISOString();
+
+      try {
+        await logRef.create({
+          ownerId,
+          commentId,
+          automationId: rule.id,
+          automationName: String(rule.name || 'Regla sin nombre').slice(0, 100),
+          instagramAccountId: cfg.instagramAccountId,
+          mediaId: String(mediaId).trim(),
+          commenterUsername: String(item.commenterUsername || 'usuario').slice(0, 100),
+          commentText: String(item.commentText || '').slice(0, 1000),
+          matchedKeyword: String(item.matchedKeyword || '').slice(0, 60),
+          dmStatus: 'PENDING',
+          publicReplyStatus: rule.publicReplyEnabled ? 'PENDING' : 'SKIPPED',
+          errorMessage: '',
+          createdAt: nowIso,
+        });
+      } catch (dupErr) {
+        if (dupErr?.code === 6 || String(dupErr?.message || '').includes('ALREADY_EXISTS')) {
+          skipped += 1;
+          results.push({
+            commentId,
+            commenterUsername: item.commenterUsername || 'usuario',
+            dmStatus: 'SKIPPED',
+            publicReplyStatus: 'SKIPPED',
+            errorMessage: 'Ya procesado anteriormente',
+          });
+          continue;
+        }
+        throw dupErr;
+      }
+
+      let dmStatus = 'FAILED';
+      let publicReplyStatus = rule.publicReplyEnabled ? 'FAILED' : 'SKIPPED';
+      const errors = [];
+
+      const dmText = renderTemplate(rule.dmMessage, {
+        username: item.commenterUsername,
+      });
+
+      try {
+        await sendPrivateReply({
+          accessToken: cfg.accessToken,
+          apiHost: cfg.apiHost || 'instagram',
+          instagramAccountId: cfg.instagramAccountId,
+          commentId,
+          message: dmText,
+          linkButtonTitle: rule.linkButtonTitle,
+          linkButtonUrl: rule.linkButtonUrl,
+        });
+        dmStatus = 'SENT';
+      } catch (dmErr) {
+        const msg = dmErr?.message || 'Error al enviar DM';
+        errors.push(`DM: ${msg}`);
+        if (RATE_LIMIT_CODES.has(dmErr?.metaCode) || dmErr?.metaSubcode === 2534001) {
+          rateLimited = true;
+          rateLimitMessage =
+            'Instagram limitó temporalmente los envíos para proteger la cuenta. Esperá 30 minutos y volvé a enviar la siguiente tanda.';
+        }
+      }
+
+      if (!rateLimited && rule.publicReplyEnabled && rule.publicReplyMessage) {
+        const publicText = pickPublicReplyVariation(rule.publicReplyMessage, {
+          username: item.commenterUsername,
+        });
+        if (publicText) {
+          try {
+            await sendCommentReply({
+              accessToken: cfg.accessToken,
+              apiHost: cfg.apiHost || 'instagram',
+              commentId,
+              message: publicText,
+            });
+            publicReplyStatus = 'SENT';
+          } catch (replyErr) {
+            errors.push(`Comentario: ${replyErr?.message || 'Error al responder comentario'}`);
+          }
+        } else {
+          publicReplyStatus = 'SKIPPED';
+        }
+      }
+
+      await logRef.update({
+        dmStatus,
+        publicReplyStatus,
+        errorMessage: errors.join(' | ').slice(0, 1000),
+      });
+
+      if (dmStatus === 'SENT') {
+        sent += 1;
+        await db
+          .collection('automations')
+          .doc(rule.id)
+          .update({
+            triggerCount: FieldValue.increment(1),
+            updatedAt: new Date().toISOString(),
+          })
+          .catch(() => {});
+      } else {
+        failed += 1;
+      }
+
+      results.push({
+        commentId,
+        commenterUsername: item.commenterUsername || 'usuario',
+        dmStatus,
+        publicReplyStatus,
+        errorMessage: errors.join(' | '),
+      });
+
+      if (rateLimited) break;
+      if (i < batch.length - 1) {
+        await sleep(1200);
+      }
+    }
+
+    return res.json({
+      sent,
+      failed,
+      skipped,
+      rateLimited,
+      rateLimitMessage,
+      results,
+    });
+  } catch (err) {
+    console.error('POST /api/backfill/send error:', err);
+    return res.status(500).json({ error: 'No se pudo completar el envío por lote.' });
   }
 });
 

@@ -17,6 +17,7 @@ import {
   CheckCircle2,
   Copy,
   ExternalLink,
+  History,
   Instagram,
   Link2,
   LogIn,
@@ -46,6 +47,8 @@ import {
 } from './firebase';
 import type {
   Automation,
+  BackfillScanResult,
+  BackfillSendResult,
   InstagramConfigView,
   InstagramMedia,
   MatchType,
@@ -53,7 +56,7 @@ import type {
   WebhookLog,
 } from './types';
 
-type Tab = 'automations' | 'connection' | 'logs';
+type Tab = 'automations' | 'backfill' | 'connection' | 'logs';
 
 interface RuleDraft {
   id?: string;
@@ -152,6 +155,16 @@ export default function App() {
   const [simMediaId, setSimMediaId] = useState('ALL');
   const [simLoading, setSimLoading] = useState(false);
   const [simResult, setSimResult] = useState<SimulationResult | null>(null);
+
+  // Backfill (existing comments)
+  const [bfMediaId, setBfMediaId] = useState('');
+  const [bfAutomationId, setBfAutomationId] = useState('ALL');
+  const [bfSkipDuplicates, setBfSkipDuplicates] = useState(true);
+  const [bfScanning, setBfScanning] = useState(false);
+  const [bfScanResult, setBfScanResult] = useState<BackfillScanResult | null>(null);
+  const [bfSelectedIds, setBfSelectedIds] = useState<string[]>([]);
+  const [bfSending, setBfSending] = useState(false);
+  const [bfSendResult, setBfSendResult] = useState<BackfillSendResult | null>(null);
 
   const webhookUrl = useMemo(() => `${window.location.origin}/api/webhook`, []);
 
@@ -515,6 +528,118 @@ export default function App() {
     }
   }
 
+  async function handleScanBackfill(e?: React.FormEvent) {
+    if (e) e.preventDefault();
+    const currentUser = await ensureSignedIn();
+    if (!currentUser) return;
+    if (!bfMediaId.trim()) {
+      showBanner('error', 'Elegí una publicación de Instagram o pegá el Media ID del post.');
+      return;
+    }
+    setBfScanning(true);
+    setBfSendResult(null);
+    try {
+      const headers = await getAuthHeader();
+      const res = await fetch('/api/backfill/scan', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          mediaId: bfMediaId.trim(),
+          automationId: bfAutomationId,
+          skipDuplicateUsers: bfSkipDuplicates,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'No se pudieron escanear los comentarios.');
+      setBfScanResult(data);
+      setBfSelectedIds((data.readyItems || []).map((i: { commentId: string }) => i.commentId));
+      showBanner(
+        'info',
+        `Escaneo listo: ${data.summary.total} comentarios revisados, ${data.summary.ready} pendientes para enviar y ${data.summary.repliedByOwner} omitidos porque ya los respondiste vos.`
+      );
+    } catch (err: unknown) {
+      showBanner('error', (err as Error).message || 'Error al escanear comentarios.');
+    } finally {
+      setBfScanning(false);
+    }
+  }
+
+  function toggleBackfillId(commentId: string) {
+    setBfSelectedIds((prev) =>
+      prev.includes(commentId) ? prev.filter((id) => id !== commentId) : [...prev, commentId]
+    );
+  }
+
+  function toggleAllBackfill() {
+    if (!bfScanResult) return;
+    if (bfSelectedIds.length === bfScanResult.readyItems.length) {
+      setBfSelectedIds([]);
+    } else {
+      setBfSelectedIds(bfScanResult.readyItems.map((i) => i.commentId));
+    }
+  }
+
+  async function handleSendBackfillBatch() {
+    if (!bfScanResult) return;
+    const currentUser = await ensureSignedIn();
+    if (!currentUser) return;
+    const selectedItems = bfScanResult.readyItems.filter((item) =>
+      bfSelectedIds.includes(item.commentId)
+    );
+    if (selectedItems.length === 0) {
+      showBanner('error', 'Seleccioná al menos un comentario pendiente para enviar.');
+      return;
+    }
+    const batchToSend = selectedItems.slice(0, 25);
+    setBfSending(true);
+    setBfSendResult(null);
+    try {
+      const headers = await getAuthHeader();
+      const res = await fetch('/api/backfill/send', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          mediaId: bfScanResult.mediaId,
+          items: batchToSend,
+        }),
+      });
+      const data: BackfillSendResult = await res.json();
+      if (!res.ok) {
+        throw new Error((data as unknown as { error?: string }).error || 'Error al enviar la tanda.');
+      }
+      setBfSendResult(data);
+
+      const processedIds = new Set(data.results.map((r) => r.commentId));
+      setBfScanResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              readyItems: prev.readyItems.filter((item) => !processedIds.has(item.commentId)),
+              summary: {
+                ...prev.summary,
+                ready: Math.max(0, prev.summary.ready - processedIds.size),
+                alreadySent: prev.summary.alreadySent + data.sent,
+              },
+            }
+          : null
+      );
+      setBfSelectedIds((prev) => prev.filter((id) => !processedIds.has(id)));
+
+      if (data.rateLimited) {
+        showBanner('error', data.rateLimitMessage || 'Instagram pausó temporalmente los envíos.');
+      } else {
+        showBanner(
+          'success',
+          `Tanda finalizada: ${data.sent} DMs enviados, ${data.skipped} omitidos, ${data.failed} con error.`
+        );
+      }
+    } catch (err: unknown) {
+      showBanner('error', (err as Error).message || 'No se pudo enviar la tanda de DMs.');
+    } finally {
+      setBfSending(false);
+    }
+  }
+
   const stats = useMemo(() => {
     const activeRules = automations.filter((a) => a.active).length;
     const sentDms = logs.filter((l) => l.dmStatus === 'SENT').length;
@@ -613,6 +738,21 @@ export default function App() {
             <Sparkles size={16} />
             Automatizaciones
             <span className="tab-badge">{automations.length}</span>
+          </button>
+          <button
+            className={`tab-btn ${tab === 'backfill' ? 'active' : ''}`}
+            onClick={() => {
+              setTab('backfill');
+              if (config?.connected && posts.length === 0 && !loadingPosts) {
+                handleSyncPosts();
+              }
+            }}
+          >
+            <History size={16} />
+            Comentarios anteriores
+            {bfScanResult && bfScanResult.readyItems.length > 0 && (
+              <span className="tab-badge">{bfScanResult.readyItems.length}</span>
+            )}
           </button>
           <button
             className={`tab-btn ${tab === 'connection' ? 'active' : ''}`}
@@ -1118,6 +1258,267 @@ export default function App() {
                 </li>
               </ol>
             </aside>
+          </div>
+        )}
+
+        {tab === 'backfill' && (
+          <div className="form-grid" style={{ gap: 20 }}>
+            <section className="card">
+              <div className="card-header">
+                <div>
+                  <h2 className="card-title">
+                    <History size={18} />
+                    Responder comentarios anteriores (sin repetir los que ya respondiste)
+                  </h2>
+                  <p className="card-subtitle">
+                    Escaneá una publicación que ya tiene comentarios: el sistema detecta y{' '}
+                    <strong>omite automáticamente los comentarios a los que ya les respondiste vos</strong>{' '}
+                    en Instagram o los que ya recibieron un DM.
+                  </p>
+                </div>
+                {config?.connected && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    type="button"
+                    onClick={handleSyncPosts}
+                    disabled={loadingPosts}
+                  >
+                    <RefreshCw size={14} />
+                    {loadingPosts ? 'Cargando posts...' : 'Actualizar publicaciones'}
+                  </button>
+                )}
+              </div>
+
+              <form className="form-grid" onSubmit={handleScanBackfill}>
+                {posts.length > 0 && (
+                  <div className="field">
+                    <label>1. Elegí la publicación de tu clienta</label>
+                    <div className="post-picker-grid">
+                      {posts.map((p) => (
+                        <button
+                          key={p.id}
+                          type="button"
+                          className={`post-option ${bfMediaId === p.id ? 'selected' : ''}`}
+                          onClick={() => setBfMediaId(p.id)}
+                        >
+                          {p.mediaUrl && <img className="post-thumb" src={p.mediaUrl} alt="" />}
+                          <span className="post-caption">
+                            {p.caption || `Sin texto (${p.mediaType})`}
+                          </span>
+                          <span style={{ fontSize: 11, color: 'var(--text-muted)', fontWeight: 600 }}>
+                            💬 {p.commentsCount} comentarios
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="field-row">
+                  <div className="field">
+                    <label htmlFor="bf-media">Media ID de la publicación</label>
+                    <input
+                      id="bf-media"
+                      className="input"
+                      value={bfMediaId}
+                      onChange={(e) => setBfMediaId(e.target.value)}
+                      placeholder="Elegí una publicación arriba o pegá su ID"
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="bf-rule">Regla a aplicar</label>
+                    <select
+                      id="bf-rule"
+                      className="select"
+                      value={bfAutomationId}
+                      onChange={(e) => setBfAutomationId(e.target.value)}
+                    >
+                      <option value="ALL">Todas las reglas activas</option>
+                      {automations.map((a) => (
+                        <option key={a.id} value={a.id}>
+                          {a.name} ({(a.keywords || []).slice(0, 3).join(', ')})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 13.5, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={bfSkipDuplicates}
+                    onChange={(e) => setBfSkipDuplicates(e.target.checked)}
+                  />
+                  <span>
+                    Enviar como máximo <strong>1 DM por persona</strong> en esta publicación (si
+                    alguien comentó dos veces, se omite el repetido)
+                  </span>
+                </label>
+
+                <div className="alert alert-info" style={{ marginBottom: 0 }}>
+                  <div>
+                    <strong>Protección de la cuenta:</strong> Meta permite enviar DM privado solo a
+                    comentarios de los <strong>últimos 7 días</strong>. Los envíos se hacen en{' '}
+                    <strong>tandas seguras de hasta 25 mensajes</strong> con pausa automática para
+                    evitar bloqueos de Instagram.
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+                  <button className="btn btn-primary" type="submit" disabled={bfScanning}>
+                    <RefreshCw size={15} />
+                    {bfScanning ? 'Escaneando comentarios...' : 'Escanear comentarios del post'}
+                  </button>
+                </div>
+              </form>
+            </section>
+
+            {bfScanResult && (
+              <>
+                <section className="stats-grid" style={{ marginBottom: 0 }}>
+                  <div className="stat-card">
+                    <div className="stat-label">Total escaneados</div>
+                    <div className="stat-value">{bfScanResult.summary.total}</div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label">Listos para enviar</div>
+                    <div className="stat-value" style={{ color: 'var(--green)' }}>
+                      {bfScanResult.summary.ready}
+                    </div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label">Ya respondidos por vos (omitidos)</div>
+                    <div className="stat-value" style={{ color: 'var(--amber)' }}>
+                      {bfScanResult.summary.repliedByOwner}
+                    </div>
+                  </div>
+                  <div className="stat-card">
+                    <div className="stat-label">Sin palabra clave / +7 días / enviados</div>
+                    <div className="stat-value" style={{ color: 'var(--text-muted)' }}>
+                      {bfScanResult.summary.noMatch +
+                        bfScanResult.summary.expired7d +
+                        bfScanResult.summary.alreadySent}
+                    </div>
+                  </div>
+                </section>
+
+                <section className="card">
+                  <div className="card-header">
+                    <div>
+                      <h2 className="card-title">
+                        Comentarios pendientes de respuesta ({bfScanResult.readyItems.length})
+                      </h2>
+                      <p className="card-subtitle">
+                        Revisá la lista. Podés destildar cualquiera que no quieras responder. Cada
+                        clic envía hasta 25 DMs de forma segura.
+                      </p>
+                    </div>
+                    {bfScanResult.readyItems.length > 0 && (
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={toggleAllBackfill}
+                        >
+                          {bfSelectedIds.length === bfScanResult.readyItems.length
+                            ? 'Destildar todos'
+                            : 'Seleccionar todos'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-primary"
+                          disabled={bfSending || bfSelectedIds.length === 0}
+                          onClick={handleSendBackfillBatch}
+                        >
+                          <Send size={15} />
+                          {bfSending
+                            ? 'Enviando tanda...'
+                            : `Enviar tanda (${Math.min(bfSelectedIds.length, 25)} de ${bfSelectedIds.length})`}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {bfSendResult && (
+                    <div
+                      className={`alert ${bfSendResult.rateLimited ? 'alert-error' : 'alert-success'}`}
+                    >
+                      <div>
+                        <strong>Resultado de la tanda:</strong> {bfSendResult.sent} enviados,{' '}
+                        {bfSendResult.skipped} omitidos, {bfSendResult.failed} con error.
+                        {bfSendResult.rateLimitMessage ? ` ${bfSendResult.rateLimitMessage}` : ''}
+                      </div>
+                    </div>
+                  )}
+
+                  {bfScanResult.readyItems.length === 0 ? (
+                    <div className="empty-state">
+                      <CheckCircle2 size={34} />
+                      <h3>No quedan comentarios pendientes</h3>
+                      <p>
+                        Todos los comentarios con palabra clave de los últimos 7 días ya fueron
+                        respondidos por vos o ya recibieron su DM.
+                        {bfScanResult.summary.expired7d > 0
+                          ? ` (${bfScanResult.summary.expired7d} comentarios tienen más de 7 días y Meta no permite enviarles DM privado.)`
+                          : ''}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="log-table-wrap">
+                      <table className="log-table">
+                        <thead>
+                          <tr>
+                            <th style={{ width: 36 }}>
+                              <input
+                                type="checkbox"
+                                checked={bfSelectedIds.length === bfScanResult.readyItems.length}
+                                onChange={toggleAllBackfill}
+                                aria-label="Seleccionar todos"
+                              />
+                            </th>
+                            <th>Usuario</th>
+                            <th>Comentario</th>
+                            <th>Palabra / Regla</th>
+                            <th>DM que se enviará</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {bfScanResult.readyItems.map((item) => (
+                            <tr key={item.commentId}>
+                              <td>
+                                <input
+                                  type="checkbox"
+                                  checked={bfSelectedIds.includes(item.commentId)}
+                                  onChange={() => toggleBackfillId(item.commentId)}
+                                  aria-label={`Seleccionar comentario de ${item.commenterUsername}`}
+                                />
+                              </td>
+                              <td>
+                                <strong>@{item.commenterUsername}</strong>
+                                <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                  {formatDate(item.timestamp)}
+                                </div>
+                              </td>
+                              <td style={{ maxWidth: 230 }}>{item.commentText}</td>
+                              <td>
+                                <div style={{ fontWeight: 600 }}>{item.automationName}</div>
+                                <span className="chip" style={{ marginTop: 4 }}>
+                                  {item.matchedKeyword}
+                                </span>
+                              </td>
+                              <td style={{ maxWidth: 280, fontSize: 12.5, color: 'var(--text-muted)' }}>
+                                {item.dmPreview}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+              </>
+            )}
           </div>
         )}
 

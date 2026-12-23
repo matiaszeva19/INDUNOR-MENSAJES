@@ -75,3 +75,53 @@ export interface SimulationResult {
   publicReplyEnabled?: boolean;
   renderedPublicReply?: string;
 }
+
+export interface BackfillCommentCandidate {
+  commentId: string;
+  commenterUsername: string;
+  commentText: string;
+  timestamp: string;
+  automationId: string;
+  automationName: string;
+  matchedKeyword: string;
+  dmPreview: string;
+  publicReplyPreview: string;
+}
+
+export interface BackfillSkippedItem {
+  commentId: string;
+  commenterUsername: string;
+  commentText: string;
+  reason: 'replied_by_owner' | 'already_sent' | 'self_comment' | 'no_match' | 'expired_7d';
+}
+
+export interface BackfillScanResult {
+  mediaId: string;
+  summary: {
+    total: number;
+    ready: number;
+    repliedByOwner: number;
+    alreadySent: number;
+    selfComments: number;
+    noMatch: number;
+    expired7d: number;
+  };
+  readyItems: BackfillCommentCandidate[];
+  skippedSample: BackfillSkippedItem[];
+}
+
+export interface BackfillSendResult {
+  sent: number;
+  failed: number;
+  skipped: number;
+  rateLimited: boolean;
+  rateLimitMessage?: string;
+  results: Array<{
+    commentId: string;
+    commenterUsername: string;
+    dmStatus: string;
+    publicReplyStatus: string;
+    errorMessage?: string;
+  }>;
+}
+
